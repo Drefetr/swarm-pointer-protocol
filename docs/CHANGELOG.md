@@ -25,6 +25,13 @@ protocol maxima require a new assertion version (`v = 2`).
 
 ### Fixed
 
+- The federation sync worker no longer reports success when the destination is
+  unreachable, returns a `5xx`, redirects the submission, or answers with a
+  `4xx` that is not a verdict on the assertion (such as `404`, `429`, or a CDN
+  block page). These count under a new `failed` field, set `ok` to `false`, and
+  exit `1`, instead of being recorded as destination rejections. A channel
+  description that cannot be read is now an error too (unless it is a `404`),
+  and a `202 Accepted` submission counts as forwarded.
 - Restored the F2 version-classification erratum in
   `spec/SPP-v1-Core-Protocol-Specification.md`, re-aligning the shipped file with
   the published release identity `4c450df9…` and removing the stale hard-coded

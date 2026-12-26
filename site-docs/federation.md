@@ -66,6 +66,10 @@ is not consensus, and replication is not mandatory mirroring. A destination may
 block an actor or channel and simply not carry an assertion the source deems
 valid.
 
+A destination that gives no verdict, for example because it is down or a proxy
+blocks the request, is recorded as a **destination failure** instead. The run
+then reports `ok: false` and exits `1`.
+
 ## Idempotency
 
 Resubmitting an assertion already present at the destination is harmless and

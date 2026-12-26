@@ -31,6 +31,7 @@ mutates an assertion
 ```text
 implementations/relay/federation/
     sync.py      the federation worker (an ordinary SPP client)
+    test_sync.py worker outcome and exit-status tests
     README.md
 ```
 
@@ -89,9 +90,20 @@ serialize -> frozen §20 validate -> POST /v1/assertions
 
 - A protocol-invalid or corrupted assertion is rejected locally and is **never**
   submitted onward. The source relay is not treated as a trusted validator.
-- A destination `4xx` is recorded as a **destination rejection**, not as a
-  source invalidity. Federation is not consensus, and replication is not
-  mandatory mirroring: protocol-valid does not imply accepted everywhere.
+- A destination `4xx` carrying the §28 error body (`{"error": "<token>", ...}`),
+  or any `413`, is recorded as a **destination rejection**, not as a source
+  invalidity. Federation is not consensus, and replication is not mandatory
+  mirroring: protocol-valid does not imply accepted everywhere.
+- A destination that gives no verdict is recorded as a **destination failure**:
+  the assertion counts under `failed`, an entry is added to `errors`, and `ok` is
+  `false`. This covers an unreachable destination, a `5xx`, a redirect (which is
+  not followed), a `4xx` without the §28 error body (such as a CDN block page),
+  and the statuses that are never about the assertion: `401`, `404`, `405`, `407`,
+  `408`, `421`, `425`, `426`, `429` and `431`. The remaining assertions are still
+  attempted, and a later run retries them all.
+- An advertised channel whose description returns `404` is not an error: §28 lets
+  a relay advertise a channel without holding its description. Any other failed
+  source read is.
 - Resubmitting an assertion already present at the destination stays harmless
   and idempotent.
 
@@ -99,9 +111,13 @@ Every run prints exactly one JSON diagnostics object:
 
 ```text
 ok, command, source, destination, mode, channel, channels,
-discovered, valid, invalid, forwarded, duplicates, rejected,
+discovered, valid, invalid, forwarded, duplicates, rejected, failed,
 results[], errors[]
 ```
+
+The exit status is `0` when `ok` is `true`, `1` when a source read or a
+destination submission failed, and `2` for invalid arguments. Destination
+rejections alone do not make a run fail.
 
 `--log <file>` appends the same JSON object as one line to that file.
 

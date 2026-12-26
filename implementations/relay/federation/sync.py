@@ -52,6 +52,9 @@ SHA256_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 FETCH_TIMEOUT = 20.0
 
+# 4xx statuses about the request or connection, never about the assertion.
+NO_VERDICT_4XX = frozenset({401, 404, 405, 407, 408, 421, 425, 426, 429, 431})
+
 
 def relay_url(base: str, path: str) -> str:
     return base.rstrip("/") + path
@@ -71,6 +74,20 @@ def http_get_json(url: str) -> tuple[int, object | None]:
         return 0, None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Surface a 3xx as its status instead of following it.
+
+    urllib replays a redirected POST as a GET, which submits nothing but can
+    still come back as a 200 from the redirect target.
+    """
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_POST_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_post_json(url: str, raw: bytes) -> tuple[int, object | None]:
     req = urllib.request.Request(
         url,
@@ -79,7 +96,7 @@ def http_post_json(url: str, raw: bytes) -> tuple[int, object | None]:
         headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
     )
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+        with _POST_OPENER.open(req, timeout=FETCH_TIMEOUT) as resp:
             try:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
             except Exception:
@@ -91,6 +108,18 @@ def http_post_json(url: str, raw: bytes) -> tuple[int, object | None]:
             return e.code, None
     except Exception:
         return 0, None
+
+
+def is_rejection(code: int, body: object | None) -> bool:
+    """True when the destination itself judged and refused the assertion.
+
+    A proxy or CDN in front of the relay can answer 400 or 403 as well, so the
+    §28 error body is required. 413 is the exception: it is normally enforced at
+    the proxy, but it is about the record and retrying cannot succeed.
+    """
+    if not 400 <= code < 500 or code in NO_VERDICT_4XX:
+        return False
+    return code == 413 or (isinstance(body, dict) and isinstance(body.get("error"), str))
 
 
 def list_advertised(base: str) -> tuple[list[str], list[str]]:
@@ -169,15 +198,16 @@ def sync(source: str, destination: str, channel: str | None,
             gathered.append((cid, env))
         if mode == "advertised":
             # Retrieve the advertised channel-description assertion itself.
-            code, one = http_get_json(
-                relay_url(source, f"/v1/assertions/sha256/{hexid}")
-            )
+            path = f"/v1/assertions/sha256/{hexid}"
+            code, one = http_get_json(relay_url(source, path))
             if code == 200 and isinstance(one, dict):
                 gathered.append((cid, one))
+            elif code != 404:  # §28: the relay need not hold a description
+                errors.append(f"GET {path} -> {code}")
 
     results: list[dict] = []
     processed: set[str] = set()
-    valid = invalid = forwarded = duplicates = rejected = 0
+    valid = invalid = forwarded = duplicates = rejected = failed = 0
 
     for cid, env in gathered:
         try:
@@ -218,7 +248,7 @@ def sync(source: str, destination: str, channel: str | None,
         processed.add(aid)
 
         code, body = http_post_json(relay_url(destination, "/v1/assertions"), raw)
-        if code == 200:
+        if code in (200, 202):  # §28: accepted, or accepted with indexing pending
             dup = bool(body.get("duplicate")) if isinstance(body, dict) else False
             if dup:
                 duplicates += 1
@@ -233,7 +263,7 @@ def sync(source: str, destination: str, channel: str | None,
                 "duplicate": dup,
                 "forwarded": not dup,
             })
-        else:
+        elif is_rejection(code, body):
             # Destination policy is independent of source validity: record the
             # rejection without reclassifying the assertion as invalid.
             rejected += 1
@@ -242,6 +272,21 @@ def sync(source: str, destination: str, channel: str | None,
                 "assertion_id": aid,
                 "valid": True,
                 "reason": "destination-rejected",
+                "destination_status": code,
+                "destination_error": body.get("error") if isinstance(body, dict) else None,
+                "forwarded": False,
+            })
+        else:
+            # No verdict: unreachable (0), redirected, a server failure, or
+            # refused before the relay judged it. The destination may not hold
+            # the assertion, so the run is not ok.
+            failed += 1
+            errors.append(f"POST /v1/assertions {aid} -> {code}")
+            results.append({
+                "channel": cid,
+                "assertion_id": aid,
+                "valid": True,
+                "reason": "destination-failed",
                 "destination_status": code,
                 "destination_error": body.get("error") if isinstance(body, dict) else None,
                 "forwarded": False,
@@ -261,6 +306,7 @@ def sync(source: str, destination: str, channel: str | None,
         "forwarded": forwarded,
         "duplicates": duplicates,
         "rejected": rejected,
+        "failed": failed,
         "results": results,
         "errors": errors,
     }
