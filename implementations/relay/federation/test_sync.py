@@ -153,7 +153,8 @@ def test_4xx_without_a_verdict_is_a_failure() -> None:
 
 def test_edge_block_is_a_failure() -> None:
     # A CDN or proxy refusing the client answers 403 without the §28 error body.
-    for body in ("<html>Access denied</html>", {"detail": "blocked"}, None):
+    for body in ("<html>Access denied</html>", {"detail": "blocked"}, None,
+                 {"error": None}, {"error": {"code": 1010}}):
         code, s, _ = sync_with([(403, body)])
         expect(code, s, exit_code=1, failed=1)
 
