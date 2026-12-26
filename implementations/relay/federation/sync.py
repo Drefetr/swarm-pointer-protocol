@@ -52,10 +52,8 @@ SHA256_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 FETCH_TIMEOUT = 20.0
 
-# 4xx statuses that say nothing about the assertion: missing credentials, wrong
-# route or method, timeout, misdirected, too early, throttled. Any other 4xx is
-# the destination's verdict.
-NO_VERDICT_4XX = frozenset({401, 404, 405, 407, 408, 421, 425, 429})
+# 4xx statuses about the request or connection, never about the assertion.
+NO_VERDICT_4XX = frozenset({401, 404, 405, 407, 408, 421, 425, 426, 429, 431})
 
 
 def relay_url(base: str, path: str) -> str:
@@ -110,6 +108,18 @@ def http_post_json(url: str, raw: bytes) -> tuple[int, object | None]:
             return e.code, None
     except Exception:
         return 0, None
+
+
+def is_rejection(code: int, body: object | None) -> bool:
+    """True when the destination itself judged and refused the assertion.
+
+    A proxy or CDN in front of the relay can answer 400 or 403 as well, so the
+    §28 error body is required. 413 is the exception: it is normally enforced at
+    the proxy, but it is about the record and retrying cannot succeed.
+    """
+    if not 400 <= code < 500 or code in NO_VERDICT_4XX:
+        return False
+    return code == 413 or (isinstance(body, dict) and isinstance(body.get("error"), str))
 
 
 def list_advertised(base: str) -> tuple[list[str], list[str]]:
@@ -253,7 +263,7 @@ def sync(source: str, destination: str, channel: str | None,
                 "duplicate": dup,
                 "forwarded": not dup,
             })
-        elif 400 <= code < 500 and code not in NO_VERDICT_4XX:
+        elif is_rejection(code, body):
             # Destination policy is independent of source validity: record the
             # rejection without reclassifying the assertion as invalid.
             rejected += 1
@@ -267,9 +277,9 @@ def sync(source: str, destination: str, channel: str | None,
                 "forwarded": False,
             })
         else:
-            # No verdict: unreachable (0), redirected, a server failure, or a
-            # NO_VERDICT_4XX. The destination may not hold the assertion, so the
-            # run is not ok.
+            # No verdict: unreachable (0), redirected, a server failure, or
+            # refused before the relay judged it. The destination may not hold
+            # the assertion, so the run is not ok.
             failed += 1
             errors.append(f"POST /v1/assertions {aid} -> {code}")
             results.append({

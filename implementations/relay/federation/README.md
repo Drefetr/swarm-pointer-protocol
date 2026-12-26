@@ -90,16 +90,20 @@ serialize -> frozen §20 validate -> POST /v1/assertions
 
 - A protocol-invalid or corrupted assertion is rejected locally and is **never**
   submitted onward. The source relay is not treated as a trusted validator.
-- A destination `4xx` about the assertion itself, such as `400` or `403`, is
-  recorded as a **destination rejection**, not as a
-  source invalidity. Federation is not consensus, and replication is not
-  mandatory mirroring: protocol-valid does not imply accepted everywhere.
+- A destination `4xx` carrying the §28 error body (`{"error": "<token>", ...}`),
+  or any `413`, is recorded as a **destination rejection**, not as a source
+  invalidity. Federation is not consensus, and replication is not mandatory
+  mirroring: protocol-valid does not imply accepted everywhere.
 - A destination that gives no verdict is recorded as a **destination failure**:
   the assertion counts under `failed`, an entry is added to `errors`, and `ok` is
   `false`. This covers an unreachable destination, a `5xx`, a redirect (which is
-  not followed), and the `4xx` statuses that are not about the assertion: `401`,
-  `404`, `405`, `407`, `408`, `421`, `425` and `429`. The remaining assertions are
-  still attempted, and a later run retries them all.
+  not followed), a `4xx` without the §28 error body (such as a CDN block page),
+  and the statuses that are never about the assertion: `401`, `404`, `405`, `407`,
+  `408`, `421`, `425`, `426`, `429` and `431`. The remaining assertions are still
+  attempted, and a later run retries them all.
+- An advertised channel whose description returns `404` is not an error: §28 lets
+  a relay advertise a channel without holding its description. Any other failed
+  source read is.
 - Resubmitting an assertion already present at the destination stays harmless
   and idempotent.
 

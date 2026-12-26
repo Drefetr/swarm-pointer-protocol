@@ -317,10 +317,10 @@ python implementations/relay/federation/sync.py \
 ```
 
 Run it from cron/systemd timer for periodic catch-up. It exits non-zero when the
-source cannot be read or the destination is unreachable or failing, so the
-scheduler can alert on it; policy rejections alone still exit `0`. Federation is not
-consensus and is not mandatory mirroring; destination policy still applies
-(`implementations/relay/federation/README.md`).
+source cannot be read, or the destination is unreachable, failing, or blocked by
+its CDN or proxy, so the scheduler can alert on it; policy rejections alone
+still exit `0`. Federation is not consensus and is not mandatory mirroring;
+destination policy still applies (`implementations/relay/federation/README.md`).
 
 ## Upgrade discipline
 

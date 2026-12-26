@@ -145,10 +145,23 @@ def test_policy_rejection_is_not_a_failure() -> None:
 def test_4xx_without_a_verdict_is_a_failure() -> None:
     # Wrong path, missing credentials, throttling: the relay never judged the
     # assertion, so a later run may well deliver it.
-    for status in (401, 404, 405, 407, 408, 421, 425, 429):
+    for status in (401, 404, 405, 407, 408, 421, 425, 426, 429, 431):
         code, s, _ = sync_with([(status, {"error": "not_found"})])
         expect(code, s, exit_code=1, failed=1)
         assert s["results"][0]["reason"] == "destination-failed", s["results"]
+
+
+def test_edge_block_is_a_failure() -> None:
+    # A CDN or proxy refusing the client answers 403 without the §28 error body.
+    for body in ("<html>Access denied</html>", {"detail": "blocked"}, None):
+        code, s, _ = sync_with([(403, body)])
+        expect(code, s, exit_code=1, failed=1)
+
+
+def test_oversized_record_is_a_rejection() -> None:
+    # Commonly enforced by the proxy, and resubmitting can never succeed.
+    code, s, _ = sync_with([(413, "<html>Too large</html>")])
+    expect(code, s, exit_code=0, rejected=1)
 
 
 def test_server_error_is_a_failure() -> None:
@@ -236,6 +249,8 @@ TESTS = [
     test_duplicate_is_success,
     test_policy_rejection_is_not_a_failure,
     test_4xx_without_a_verdict_is_a_failure,
+    test_edge_block_is_a_failure,
+    test_oversized_record_is_a_rejection,
     test_server_error_is_a_failure,
     test_refused_connection_is_a_failure,
     test_redirected_submission_is_a_failure,
