@@ -4,9 +4,10 @@
 Runs `sync.py` against scripted in-process source and destination relays and
 checks how each submission outcome is counted and reported:
 
-    accepted (200, 202), idempotent duplicate, policy rejection (4xx),
-    server failure (5xx), refused connection, unfollowed redirect, a failure
-    part-way through a run, and the --log copy of the diagnostics.
+    accepted (200, 202), idempotent duplicate, policy rejection (4xx), a 4xx
+    that is not a verdict on the assertion, server failure (5xx), refused
+    connection, unfollowed redirect, a failure part-way through a run, an
+    unreadable channel description, and the --log copy of the diagnostics.
 
 A destination that never gave a verdict must not look like a successful run:
 `ok` is false and the exit status is 1. A policy rejection is a verdict.
@@ -17,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import socket
 import sys
 import tempfile
 import threading
@@ -39,15 +39,18 @@ CHANNEL = POINTER_ENV["channel"]
 class ScriptedRelay(ThreadingHTTPServer):
     """Serves `items` for every GET and answers POSTs from `replies` in order.
 
-    Each reply is (status, body, extra headers); the last one repeats.
+    Each reply is (status, body, extra headers); the last one repeats. `routes`
+    maps a GET path to a (status, body) that replaces the default.
     """
 
     daemon_threads = True
 
-    def __init__(self, items: list | None = None, replies: list | None = None) -> None:
+    def __init__(self, items: list | None = None, replies: list | None = None,
+                 routes: dict | None = None) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.items = items or []
         self.replies = replies or []
+        self.routes = routes or {}
         self.posts: list[bytes] = []
         self.gets: list[str] = []
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
@@ -76,7 +79,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.server.gets.append(self.path)
-        self._reply(200, {"items": self.server.items, "next": None})
+        default = (200, {"items": self.server.items, "next": None})
+        self._reply(*self.server.routes.get(self.path, default))
 
     def do_POST(self) -> None:
         self.server.posts.append(self.rfile.read(int(self.headers["Content-Length"])))
@@ -84,11 +88,13 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(*(replies.pop(0) if len(replies) > 1 else replies[0]))
 
 
-def run_sync(source: str, destination: str, *extra: str) -> tuple[int, dict]:
+def run_sync(source: str, destination: str, *extra: str,
+             channel: str | None = CHANNEL) -> tuple[int, dict]:
+    if channel is not None:
+        extra = ("--channel", channel, *extra)
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        code = sync.main(["--source", source, "--destination", destination,
-                          "--channel", CHANNEL, *extra])
+        code = sync.main(["--source", source, "--destination", destination, *extra])
     lines = out.getvalue().splitlines()
     assert len(lines) == 1, f"expected one JSON line, got {lines}"
     return code, json.loads(lines[0])
@@ -128,12 +134,21 @@ def test_duplicate_is_success() -> None:
 
 
 def test_policy_rejection_is_not_a_failure() -> None:
-    for status in (400, 403):
+    for status in (400, 403, 413, 422):
         code, s, _ = sync_with([(status, {"error": "policy", "message": "no"})])
         expect(code, s, exit_code=0, rejected=1)
         r = s["results"][0]
         assert (r["valid"], r["reason"], r["destination_status"], r["destination_error"]) == (
             True, "destination-rejected", status, "policy"), r
+
+
+def test_4xx_without_a_verdict_is_a_failure() -> None:
+    # Wrong path, missing credentials, throttling: the relay never judged the
+    # assertion, so a later run may well deliver it.
+    for status in (401, 404, 405, 407, 408, 421, 425, 429):
+        code, s, _ = sync_with([(status, {"error": "not_found"})])
+        expect(code, s, exit_code=1, failed=1)
+        assert s["results"][0]["reason"] == "destination-failed", s["results"]
 
 
 def test_server_error_is_a_failure() -> None:
@@ -147,12 +162,10 @@ def test_server_error_is_a_failure() -> None:
 
 
 def test_refused_connection_is_a_failure() -> None:
-    # Bind then close, so the port is known to have no listener.
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        dead = f"http://127.0.0.1:{probe.getsockname()[1]}"
+    # Port 1 is reserved (tcpmux); unlike a released ephemeral port, no other
+    # process will be handed it while the test runs.
     with ScriptedRelay(items=[POINTER_ENV]) as src:
-        code, s = run_sync(src.url, dead)
+        code, s = run_sync(src.url, "http://127.0.0.1:1")
     expect(code, s, exit_code=1, failed=1)
     assert s["results"][0]["destination_status"] == 0
     assert s["valid"] == 1 and s["invalid"] == 0, "outage reclassified the assertion"
@@ -179,6 +192,34 @@ def test_failure_part_way_keeps_going() -> None:
     assert len(s["errors"]) == 1, s["errors"]
 
 
+def sync_advertised(description: tuple[int, object]) -> tuple[int, dict]:
+    routes = {
+        "/v1/channels": (200, {"items": [CHANNEL], "next": None}),
+        "/v1/assertions/sha256/" + CHANNEL.split(":", 1)[1]: description,
+    }
+    with ScriptedRelay(items=[POINTER_ENV], routes=routes) as src, \
+            ScriptedRelay(replies=[(200, {"id": "x", "duplicate": False})]) as dst:
+        return run_sync(src.url, dst.url, channel=None)
+
+
+def test_advertised_channel_description_is_forwarded() -> None:
+    code, s = sync_advertised((200, CHANNEL_ENV))
+    expect(code, s, exit_code=0, forwarded=2)
+
+
+def test_unreadable_channel_description_is_a_failure() -> None:
+    for description in ((503, {"error": "unavailable"}), (200, ["not an assertion"])):
+        code, s = sync_advertised(description)
+        expect(code, s, exit_code=1, forwarded=1)
+        assert "/v1/assertions/sha256/" in s["errors"][0], s["errors"]
+
+
+def test_absent_channel_description_is_not_a_failure() -> None:
+    # §28: a relay may advertise a channel without holding its description.
+    code, s = sync_advertised((404, {"error": "not_found"}))
+    expect(code, s, exit_code=0, forwarded=1)
+
+
 def test_log_file_matches_stdout() -> None:
     with tempfile.TemporaryDirectory(prefix="spp-sync-test-") as tmp:
         log = Path(tmp) / "sync.jsonl"
@@ -194,10 +235,14 @@ TESTS = [
     test_accepted_pending_index_is_forwarded,
     test_duplicate_is_success,
     test_policy_rejection_is_not_a_failure,
+    test_4xx_without_a_verdict_is_a_failure,
     test_server_error_is_a_failure,
     test_refused_connection_is_a_failure,
     test_redirected_submission_is_a_failure,
     test_failure_part_way_keeps_going,
+    test_advertised_channel_description_is_forwarded,
+    test_unreadable_channel_description_is_a_failure,
+    test_absent_channel_description_is_not_a_failure,
     test_log_file_matches_stdout,
 ]
 

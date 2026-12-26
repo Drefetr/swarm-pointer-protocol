@@ -52,6 +52,11 @@ SHA256_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 FETCH_TIMEOUT = 20.0
 
+# 4xx statuses that say nothing about the assertion: missing credentials, wrong
+# route or method, timeout, misdirected, too early, throttled. Any other 4xx is
+# the destination's verdict.
+NO_VERDICT_4XX = frozenset({401, 404, 405, 407, 408, 421, 425, 429})
+
 
 def relay_url(base: str, path: str) -> str:
     return base.rstrip("/") + path
@@ -183,11 +188,12 @@ def sync(source: str, destination: str, channel: str | None,
             gathered.append((cid, env))
         if mode == "advertised":
             # Retrieve the advertised channel-description assertion itself.
-            code, one = http_get_json(
-                relay_url(source, f"/v1/assertions/sha256/{hexid}")
-            )
+            path = f"/v1/assertions/sha256/{hexid}"
+            code, one = http_get_json(relay_url(source, path))
             if code == 200 and isinstance(one, dict):
                 gathered.append((cid, one))
+            elif code != 404:  # §28: the relay need not hold a description
+                errors.append(f"GET {path} -> {code}")
 
     results: list[dict] = []
     processed: set[str] = set()
@@ -247,7 +253,7 @@ def sync(source: str, destination: str, channel: str | None,
                 "duplicate": dup,
                 "forwarded": not dup,
             })
-        elif 400 <= code < 500:
+        elif 400 <= code < 500 and code not in NO_VERDICT_4XX:
             # Destination policy is independent of source validity: record the
             # rejection without reclassifying the assertion as invalid.
             rejected += 1
@@ -261,8 +267,9 @@ def sync(source: str, destination: str, channel: str | None,
                 "forwarded": False,
             })
         else:
-            # No verdict: unreachable (0), redirected, or a server failure. The
-            # destination may not hold the assertion, so the run is not ok.
+            # No verdict: unreachable (0), redirected, a server failure, or a
+            # NO_VERDICT_4XX. The destination may not hold the assertion, so the
+            # run is not ok.
             failed += 1
             errors.append(f"POST /v1/assertions {aid} -> {code}")
             results.append({
