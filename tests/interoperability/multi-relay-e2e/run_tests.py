@@ -84,6 +84,7 @@ EXPECTED = [
     "relay-local policy divergence",
     "R1 failure",
     "continued operation through R2",
+    "sync reports unreachable destination",
     "R1 recovery",
     "catch-up synchronization",
     "independent arrival order",
@@ -309,13 +310,16 @@ class Harness:
         return [str(TSX), str(AGENT_B), *args]
 
     def run_client(self, argv: list[str]) -> dict:
+        return self.run_client_status(argv)[1]
+
+    def run_client_status(self, argv: list[str]) -> tuple[int, dict]:
         proc = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=600)
         lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
         if not lines:
             raise AssertionError(
                 f"client produced no JSON result: {argv}\nstdout={proc.stdout}\nstderr={proc.stderr}"
             )
-        return json.loads(lines[-1])
+        return proc.returncode, json.loads(lines[-1])
 
     def a_status(self) -> dict:
         return self.run_client(self.a("status", "--state", str(self.A_STATE)))
@@ -355,10 +359,14 @@ class Harness:
         return self.run_client(argv)
 
     def sync(self, source: str, destination: str, channel: str | None = None) -> dict:
+        return self.sync_status(source, destination, channel)[1]
+
+    def sync_status(self, source: str, destination: str,
+                    channel: str | None = None) -> tuple[int, dict]:
         argv = [PY, str(SYNC), "--source", source, "--destination", destination]
         if channel:
             argv += ["--channel", channel]
-        return self.run_client(argv)
+        return self.run_client_status(argv)
 
     # -- relay views ------------------------------------------------------ #
 
@@ -579,11 +587,22 @@ def run(keep: bool) -> int:
         h.check(res["fetched"] and res["hash_ok"] and res["stored"], f"B failed PE2 fetch: {res}")
         h.p("continued operation through R2")
 
+        # -------- sync into a stopped relay is not a success --------------- #
+        held = h.channel_ids(R2_PORT, C)
+        code, r = h.sync_status(R2, R1, C)
+        h.check(code == 1 and r["ok"] is False, f"sync into down R1 reported success: {code} {r}")
+        h.check(r["failed"] == len(held) and r["forwarded"] == r["rejected"] == 0,
+                f"down destination miscounted: {r}")
+        h.check(r["invalid"] == 0, f"outage reclassified assertions: {r}")
+        h.p("sync reports unreachable destination")
+
         # -------- relay recovery and catch-up ----------------------------- #
         h.start_relay("r1", R1_PORT, h.R1_DB)
         h.check(pe2_id not in h.channel_ids(R1_PORT, C), "restarted R1 unexpectedly has PE2")
         h.p("R1 recovery")
-        h.sync(R2, R1, C)
+        code, r = h.sync_status(R2, R1, C)
+        h.check(code == 0 and r["ok"] is True, f"catch-up sync failed: {code} {r}")
+        h.check(r["forwarded"] == 1 and r["failed"] == 0, f"catch-up counts {r}")
         h.sync(R2, R1)
         h.check(pe2_id in h.channel_ids(R1_PORT, C), "R1 did not catch up PE2")
         h.check(h.same_set(h.channel_ids(R1_PORT, C), h.channel_ids(R2_PORT, C)),

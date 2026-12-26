@@ -25,6 +25,10 @@ protocol maxima require a new assertion version (`v = 2`).
 
 ### Fixed
 
+- The federation sync worker no longer reports success when the destination is
+  unreachable, returns a `5xx`, or redirects the submission. These count under a
+  new `failed` field, set `ok` to `false`, and exit `1`, instead of being recorded
+  as destination rejections. A `202 Accepted` submission now counts as forwarded.
 - Restored the F2 version-classification erratum in
   `spec/SPP-v1-Core-Protocol-Specification.md`, re-aligning the shipped file with
   the published release identity `4c450df9…` and removing the stale hard-coded

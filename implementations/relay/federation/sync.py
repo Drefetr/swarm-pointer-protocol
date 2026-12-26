@@ -71,6 +71,20 @@ def http_get_json(url: str) -> tuple[int, object | None]:
         return 0, None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Surface a 3xx as its status instead of following it.
+
+    urllib replays a redirected POST as a GET, which submits nothing but can
+    still come back as a 200 from the redirect target.
+    """
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_POST_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_post_json(url: str, raw: bytes) -> tuple[int, object | None]:
     req = urllib.request.Request(
         url,
@@ -79,7 +93,7 @@ def http_post_json(url: str, raw: bytes) -> tuple[int, object | None]:
         headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
     )
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+        with _POST_OPENER.open(req, timeout=FETCH_TIMEOUT) as resp:
             try:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
             except Exception:
@@ -177,7 +191,7 @@ def sync(source: str, destination: str, channel: str | None,
 
     results: list[dict] = []
     processed: set[str] = set()
-    valid = invalid = forwarded = duplicates = rejected = 0
+    valid = invalid = forwarded = duplicates = rejected = failed = 0
 
     for cid, env in gathered:
         try:
@@ -218,7 +232,7 @@ def sync(source: str, destination: str, channel: str | None,
         processed.add(aid)
 
         code, body = http_post_json(relay_url(destination, "/v1/assertions"), raw)
-        if code == 200:
+        if code in (200, 202):  # §28: accepted, or accepted with indexing pending
             dup = bool(body.get("duplicate")) if isinstance(body, dict) else False
             if dup:
                 duplicates += 1
@@ -233,7 +247,7 @@ def sync(source: str, destination: str, channel: str | None,
                 "duplicate": dup,
                 "forwarded": not dup,
             })
-        else:
+        elif 400 <= code < 500:
             # Destination policy is independent of source validity: record the
             # rejection without reclassifying the assertion as invalid.
             rejected += 1
@@ -242,6 +256,20 @@ def sync(source: str, destination: str, channel: str | None,
                 "assertion_id": aid,
                 "valid": True,
                 "reason": "destination-rejected",
+                "destination_status": code,
+                "destination_error": body.get("error") if isinstance(body, dict) else None,
+                "forwarded": False,
+            })
+        else:
+            # No verdict: unreachable (0), redirected, or a server failure. The
+            # destination may not hold the assertion, so the run is not ok.
+            failed += 1
+            errors.append(f"POST /v1/assertions {aid} -> {code}")
+            results.append({
+                "channel": cid,
+                "assertion_id": aid,
+                "valid": True,
+                "reason": "destination-failed",
                 "destination_status": code,
                 "destination_error": body.get("error") if isinstance(body, dict) else None,
                 "forwarded": False,
@@ -261,6 +289,7 @@ def sync(source: str, destination: str, channel: str | None,
         "forwarded": forwarded,
         "duplicates": duplicates,
         "rejected": rejected,
+        "failed": failed,
         "results": results,
         "errors": errors,
     }

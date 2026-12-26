@@ -16,8 +16,9 @@ Runs the gates that must pass before ``v = 1`` can be frozen:
    11. binary64 fuzz               random + biased corpus, independent oracle
    12. relay interoperability      both relays over the HTTP profile
    13. durable relay               SQLite §27/§28 relay persistence
-   14. durable two-agent e2e       cross-language pointer exchange + cold restart
-   15. multi-relay federation e2e  two relays, client union, GET/POST federation
+   14. federation sync             worker outcome and exit-status reporting
+   15. durable two-agent e2e       cross-language pointer exchange + cold restart
+   16. multi-relay federation e2e  two relays, client union, GET/POST federation
 
 Implementations only ever consume the committed ``tests/conformance/vectors/suite.json``.
 They never regenerate expected results at test time.
@@ -94,6 +95,10 @@ def main() -> int:
         steps.append(
             ("durable relay",
              [py, str(ROOT / "implementations" / "relay" / "test_relay.py")], ROOT)
+        )
+        steps.append(
+            ("federation sync",
+             [py, str(ROOT / "implementations" / "relay" / "federation" / "test_sync.py")], ROOT)
         )
         steps.append(
             ("durable two-agent e2e",

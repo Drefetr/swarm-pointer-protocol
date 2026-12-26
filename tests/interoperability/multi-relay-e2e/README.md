@@ -90,6 +90,7 @@ PASS explicit capability-channel synchronization
 PASS relay-local policy divergence
 PASS R1 failure
 PASS continued operation through R2
+PASS sync reports unreachable destination
 PASS R1 recovery
 PASS catch-up synchronization
 PASS independent arrival order
@@ -128,7 +129,8 @@ Test 11  R2 restarts with SPP_BLOCK_ACTOR; the worker forwards an otherwise
          valid assertion from the blocked actor and records destination 403
          without reclassifying it as invalid; R1 still holds both actors
 Test 12  R1 is stopped; Agent A still publishes through R2 and Agent B still
-         discovers the new assertion through R2
+         discovers the new assertion through R2; a sync into the stopped R1
+         reports ok=false and exits 1 rather than recording rejections
 Test 13  R1 restarts from disk, is caught up from R2, and both converge
 Test 14  deliberately different insertion orders still converge to the same
          accepted assertion-id set (no storage/HTTP/chronology ordering claimed)
